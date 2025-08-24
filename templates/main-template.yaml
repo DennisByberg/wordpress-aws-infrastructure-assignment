@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Simple WordPress LAMP stack on AL2023'
+
+Parameters:
+  AllowedSSHCIDR:
+    Type: String
+    Default: '0.0.0.0/0'
+    Description: 'CIDR block for SSH access'
+
+  DatabaseRootPassword:
+    Type: String
+    NoEcho: true
+    Default: 'ChangeMe123!'
+    Description: 'Root password for MariaDB (change this when deploy!)'
+    MinLength: 8
+
+  WordPressDBPassword:
+    Type: String
+    NoEcho: true
+    Default: 'ChangeMe456!'
+    Description: 'WordPress database password (change this when deploy!)'
+    MinLength: 8
+
+Resources:
+  WebServerKeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: !Sub 'wordpress-key-${AWS::StackName}'
+
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for WordPress
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedSSHCIDR
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  WebServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: ami-0b83c7f5e2823d1f4 # Amazon Linux 2023
+      InstanceType: t3.micro
+      KeyName: !Ref WebServerKeyPair
+      SecurityGroupIds:
+        - !GetAtt WebServerSecurityGroup.GroupId
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+
+          # === LAMP Tutorial - Install packages ===
+          dnf upgrade -y
+          dnf install -y httpd wget php-fpm php-mysqli php-json php php-devel
+          dnf install -y mariadb105-server php-mysqlnd php-gd
+
+          # === LAMP Tutorial - Start services ===
+          systemctl start httpd mariadb
+          systemctl enable httpd mariadb
+
+          # === LAMP Tutorial - File permissions ===
+          usermod -a -G apache ec2-user
+          chown -R ec2-user:apache /var/www
+          chmod 2775 /var/www
+          find /var/www -type d -exec chmod 2775 {} \;
+          find /var/www -type f -exec chmod 0664 {} \;
+
+          # === LAMP Tutorial - Secure database ===
+          mysql -u root << 'EOF'
+          ALTER USER 'root'@'localhost' IDENTIFIED BY '${DatabaseRootPassword}';
+          DELETE FROM mysql.user WHERE User='';
+          DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+          DROP DATABASE IF EXISTS test;
+          DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
+          FLUSH PRIVILEGES;
+          EOF
+
+          # === WordPress Tutorial - Download WordPress ===
+          cd /home/ec2-user
+          wget https://wordpress.org/latest.tar.gz
+          tar -xzf latest.tar.gz
+
+          # === WordPress Tutorial - Create database ===
+          mysql -u root -p${DatabaseRootPassword} << 'EOF'
+          CREATE USER 'wordpress-user'@'localhost' IDENTIFIED BY '${WordPressDBPassword}';
+          CREATE DATABASE `wordpress-db`;
+          GRANT ALL PRIVILEGES ON `wordpress-db`.* TO "wordpress-user"@"localhost";
+          FLUSH PRIVILEGES;
+          EOF
+
+          # === WordPress Tutorial - Configure wp-config.php ===
+          cp wordpress/wp-config-sample.php wordpress/wp-config.php
+          sed -i "s/database_name_here/wordpress-db/" wordpress/wp-config.php
+          sed -i "s/username_here/wordpress-user/" wordpress/wp-config.php
+          sed -i "s/password_here/${WordPressDBPassword}/" wordpress/wp-config.php
+
+          # === WordPress Tutorial - Install WordPress files ===
+          cp -r wordpress/* /var/www/html/
+
+          # === WordPress Tutorial - Allow permalinks ===
+          sed -i '/<Directory "\/var\/www\/html">/,/<\/Directory>/ s/AllowOverride None/AllowOverride All/' /etc/httpd/conf/httpd.conf
+
+          # === WordPress Tutorial - Fix file permissions ===
+          chown -R apache /var/www
+          chgrp -R apache /var/www
+          chmod 2775 /var/www
+          find /var/www -type d -exec chmod 2775 {} \;
+          find /var/www -type f -exec chmod 0644 {} \;
+
+          # Restart Apache
+          systemctl restart httpd
+
+Outputs:
+  WordPressURL:
+    Description: WordPress URL
+    Value: !Sub 'http://${WebServerInstance.PublicIp}/'
+
+  SSHCommand:
+    Description: SSH command
+    Value: !Sub 'ssh -i ${WebServerKeyPair}.pem ec2-user@${WebServerInstance.PublicIp}'
