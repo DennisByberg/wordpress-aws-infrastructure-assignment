@@ -199,6 +199,7 @@ Resources:
         - Key: Name
           Value: !Sub '${AWS::StackName}-efs-sg'
 
+  # Mount target #1
   EFSMountTarget1:
     Type: AWS::EFS::MountTarget
     Properties:
@@ -207,6 +208,7 @@ Resources:
       SecurityGroups:
         - !Ref EFSSecurityGroup
 
+  # Mount target #2
   EFSMountTarget2:
     Type: AWS::EFS::MountTarget
     Properties:
@@ -215,6 +217,7 @@ Resources:
       SecurityGroups:
         - !Ref EFSSecurityGroup
 
+  # Mount target #3
   EFSMountTarget3:
     Type: AWS::EFS::MountTarget
     Properties:
