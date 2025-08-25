@@ -18,7 +18,7 @@ aws cloudformation deploy \
     --stack-name $STACK_NAME \
     --region $REGION \
     --parameter-overrides AllowedSSHCIDR=$SSH_CIDR \
-    --capabilities CAPABILITY_IAM \
+    --capabilities CAPABILITY_NAMED_IAM \
     --no-fail-on-empty-changeset
 
 echo -e "\n=== Stack Outputs ==="
