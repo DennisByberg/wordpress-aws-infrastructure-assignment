@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'WordPress LAMP stack with RDS MariaDB on AL2023'
+Description: 'Scalable WordPress LAMP stack with RDS MariaDB, ALB, and Auto Scaling'
 
 Parameters:
   AllowedSSHCIDR:
@@ -7,7 +7,6 @@ Parameters:
     Default: '0.0.0.0/0'
     Description: 'CIDR block for SSH access'
 
-  # Ny parameter för RDS
   RDSMasterPassword:
     Type: String
     NoEcho: true
@@ -23,7 +22,7 @@ Parameters:
     MinLength: 8
 
 Resources:
-  # === VPC och Subnets för RDS ===
+  # === VPC och Subnets ===
   VPC:
     Type: AWS::EC2::VPC
     Properties:
@@ -34,6 +33,7 @@ Resources:
         - Key: Name
           Value: !Sub '${AWS::StackName}-vpc'
 
+  # Subnet 1
   PublicSubnet1:
     Type: AWS::EC2::Subnet
     Properties:
@@ -45,6 +45,7 @@ Resources:
         - Key: Name
           Value: !Sub '${AWS::StackName}-public-subnet-1'
 
+  # Subnet 2
   PublicSubnet2:
     Type: AWS::EC2::Subnet
     Properties:
@@ -55,6 +56,18 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-public-subnet-2'
+
+  # Subnet 3
+  PublicSubnet3:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [2, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-subnet-3'
 
   InternetGateway:
     Type: AWS::EC2::InternetGateway
@@ -97,23 +110,50 @@ Resources:
       SubnetId: !Ref PublicSubnet2
       RouteTableId: !Ref PublicRouteTable
 
+  PublicSubnetRouteTableAssociation3:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet3
+      RouteTableId: !Ref PublicRouteTable
+
   # === Security Groups ===
   WebServerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Security group for WordPress web server
+      GroupDescription: Security group for WordPress web servers with ALB
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 22
           ToPort: 22
           CidrIp: !Ref AllowedSSHCIDR
+          Description: SSH access
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+          Description: HTTP access from ALB
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-web-sg'
+
+  # Security group for ALB
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Application Load Balancer
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
           CidrIp: 0.0.0.0/0
+          Description: HTTP access from internet
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-alb-sg'
 
-  # Ny security group för RDS
+  # Security group for RDS
   RDSSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -131,7 +171,59 @@ Resources:
           CidrIp: 0.0.0.0/0
           Description: 'Allow MySQL/Aurora access from anywhere (for development)'
 
-  # === RDS Subnet Group ===
+  # === EFS Resources ===
+  WordPressEFS:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      PerformanceMode: generalPurpose
+      ThroughputMode: provisioned
+      ProvisionedThroughputInMibps: 10
+      Encrypted: true
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-wordpress-efs'
+
+  # Security group for EFS
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for EFS mount targets
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+          Description: NFS access from web servers
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-efs-sg'
+
+  EFSMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WordPressEFS
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  EFSMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WordPressEFS
+      SubnetId: !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  EFSMountTarget3:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WordPressEFS
+      SubnetId: !Ref PublicSubnet3
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  # === RDS Resources ===
   DBSubnetGroup:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
@@ -139,11 +231,11 @@ Resources:
       SubnetIds:
         - !Ref PublicSubnet1
         - !Ref PublicSubnet2
+        - !Ref PublicSubnet3
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-db-subnet-group'
 
-  # === RDS MariaDB Instance ===
   WordPressDB:
     Type: AWS::RDS::DBInstance
     Properties:
@@ -167,99 +259,243 @@ Resources:
         - Key: Name
           Value: !Sub '${AWS::StackName}-mariadb'
 
+  # === IAM Resources för Auto Scaling ===
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'WordPress-EC2-Role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: EC2TaggingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:CreateTags
+                  - ec2:DescribeInstances
+                Resource: '*'
+
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub 'WordPress-EC2-Profile-${AWS::StackName}'
+      Roles:
+        - !Ref WebServerRole
+
+  # === Key Pair ===
   WebServerKeyPair:
     Type: AWS::EC2::KeyPair
     Properties:
       KeyName: !Sub 'wordpress-key-${AWS::StackName}'
 
-  WebServerInstance:
-    Type: AWS::EC2::Instance
+  # === Launch Template ===
+  WordPressLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
     DependsOn: WordPressDB
     Properties:
-      ImageId: ami-0b83c7f5e2823d1f4 # Amazon Linux 2023
-      InstanceType: t3.micro
-      KeyName: !Ref WebServerKeyPair
-      SecurityGroupIds:
-        - !Ref WebServerSecurityGroup
-      SubnetId: !Ref PublicSubnet1
-      UserData:
-        Fn::Base64: !Sub |
-          #!/bin/bash
-          exec > >(tee /var/log/user-data.log|logger -t user-data -s 2>/dev/console) 2>&1
+      LaunchTemplateName: !Sub '${AWS::StackName}-template'
+      LaunchTemplateData:
+        ImageId: ami-0b83c7f5e2823d1f4
+        InstanceType: t3.micro
+        KeyName: !Ref WebServerKeyPair
+        SecurityGroupIds:
+          - !Ref WebServerSecurityGroup
+        IamInstanceProfile:
+          Name: !Ref WebServerInstanceProfile
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee /var/log/user-data.log|logger -t user-data -s 2>/dev/console) 2>&1
+            set -eux
 
-          # === LAMP Tutorial - Install packages ===
-          dnf upgrade -y
-          dnf install -y httpd wget php-fpm php-mysqli php-json php php-devel
-          dnf install -y php-mysqlnd php-gd mariadb105
+            # Get instance metadata
+            TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            INSTANCE_ID=$(curl -H "X-aws-ec2-metadata-token: $TOKEN" -s http://169.254.169.254/latest/meta-data/instance-id)
 
-          # === LAMP Tutorial - Start services ===
-          systemctl start httpd php-fpm
-          systemctl enable httpd php-fpm
+            # Tag instance
+            sleep 30
+            /usr/bin/aws ec2 create-tags --resources $INSTANCE_ID --tags Key=Name,Value="WordPress-$INSTANCE_ID" --region eu-north-1 || echo "Tagging failed"
 
-          # === LAMP Tutorial - File permissions ===
-          usermod -a -G apache ec2-user
-          chown -R ec2-user:apache /var/www
-          chmod 2775 /var/www
-          find /var/www -type d -exec chmod 2775 {} \;
-          find /var/www -type f -exec chmod 0664 {} \;
+            # === LAMP Installation ===
+            dnf upgrade -y
+            dnf install -y httpd wget php-fpm php-mysqli php-json php php-devel
+            dnf install -y php-mysqlnd php-gd mariadb105 amazon-efs-utils
 
-          # === WordPress Tutorial - Download WordPress ===
-          cd /home/ec2-user
-          wget https://wordpress.org/latest.tar.gz
-          tar -xzf latest.tar.gz
+            # === Start services ===
+            systemctl start httpd php-fpm
+            systemctl enable httpd php-fpm
 
-          # === WordPress Tutorial - Create database on RDS ===
-          mysql -h ${WordPressDB.Endpoint.Address} -u admin -p${RDSMasterPassword} << 'EOF'
-          CREATE USER 'wordpress-user'@'%' IDENTIFIED BY '${WordPressDBPassword}';
-          CREATE DATABASE IF NOT EXISTS `wordpressdb`;
-          GRANT ALL PRIVILEGES ON `wordpressdb`.* TO 'wordpress-user'@'%';
-          FLUSH PRIVILEGES;
-          EOF
+            # === File permissions ===
+            usermod -a -G apache ec2-user
+            chown -R ec2-user:apache /var/www
+            chmod 2775 /var/www
+            find /var/www -type d -exec chmod 2775 {} \;
+            find /var/www -type f -exec chmod 0664 {} \;
 
-          # === WordPress Tutorial - Configure wp-config.php ===
-          cp wordpress/wp-config-sample.php wordpress/wp-config.php
-          sed -i "s/database_name_here/wordpressdb/" wordpress/wp-config.php
-          sed -i "s/username_here/wordpress-user/" wordpress/wp-config.php
-          sed -i "s/password_here/${WordPressDBPassword}/" wordpress/wp-config.php
-          sed -i "s/localhost/${WordPressDB.Endpoint.Address}/" wordpress/wp-config.php
+            # === Mount EFS ===
+            mkdir -p /mnt/efs
+            echo "Waiting for EFS mount targets..."
+            sleep 60
+            mount -t efs ${WordPressEFS}.efs.eu-north-1.amazonaws.com:/ /mnt/efs
+            echo "${WordPressEFS}.efs.eu-north-1.amazonaws.com:/ /mnt/efs efs defaults,_netdev" >> /etc/fstab
 
-          # === WordPress Tutorial - Install WordPress files ===
-          cp -r wordpress/* /var/www/html/
+            # === WordPress Setup (only on first instance) ===
+            if [ ! -f /mnt/efs/wordpress-installed ]; then
+              cd /tmp
+              wget https://wordpress.org/latest.tar.gz
+              tar -xzf latest.tar.gz
 
-          # === WordPress Tutorial - Allow permalinks ===
-          sed -i '/<Directory "\/var\/www\/html">/,/<\/Directory>/ s/AllowOverride None/AllowOverride All/' /etc/httpd/conf/httpd.conf
+              # === Create database ===
+              mysql -h ${WordPressDB.Endpoint.Address} -u admin -p${RDSMasterPassword} << 'EOF'
+            CREATE USER IF NOT EXISTS 'wordpress-user'@'%' IDENTIFIED BY '${WordPressDBPassword}';
+            CREATE DATABASE IF NOT EXISTS `wordpressdb`;
+            GRANT ALL PRIVILEGES ON `wordpressdb`.* TO 'wordpress-user'@'%';
+            FLUSH PRIVILEGES;
+            EOF
 
-          # === WordPress Tutorial - Fix file permissions ===
-          chown -R apache /var/www
-          chgrp -R apache /var/www
-          chmod 2775 /var/www
-          find /var/www -type d -exec chmod 2775 {} \;
-          find /var/www -type f -exec chmod 0644 {} \;
+              # === Configure WordPress ===
+              cp wordpress/wp-config-sample.php wordpress/wp-config.php
+              sed -i "s/database_name_here/wordpressdb/" wordpress/wp-config.php
+              sed -i "s/username_here/wordpress-user/" wordpress/wp-config.php
+              sed -i "s/password_here/${WordPressDBPassword}/" wordpress/wp-config.php
+              sed -i "s/localhost/${WordPressDB.Endpoint.Address}/" wordpress/wp-config.php
 
-          # Restart Apache
-          systemctl restart httpd
+              # === Copy to EFS ===
+              cp -r wordpress/* /mnt/efs/
+              touch /mnt/efs/wordpress-installed
+            fi
+
+            # === Link WordPress files to web root ===
+            rm -rf /var/www/html/*
+            ln -sf /mnt/efs/* /var/www/html/
+
+            # === Configure Apache ===
+            sed -i '/<Directory "\/var\/www\/html">/,/<\/Directory>/ s/AllowOverride None/AllowOverride All/' /etc/httpd/conf/httpd.conf
+
+            # === Fix permissions ===
+            chown -R apache:apache /var/www/html
+            chmod -R 755 /var/www/html
+
+            # === Restart Apache ===
+            systemctl restart httpd
+
+            echo "WordPress setup completed on instance $INSTANCE_ID"
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-wordpress-server'
+              - Key: Environment
+                Value: production
+
+  # === Target Group ===
+  WordPressTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-tg'
+      Protocol: HTTP
+      Port: 80
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckIntervalSeconds: 30
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-wordpress-tg'
+
+  # === Application Load Balancer ===
+  WordPressLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+        - !Ref PublicSubnet3
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-wordpress-alb'
+
+  # === ALB Listener ===
+  WordPressListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WordPressTargetGroup
+      LoadBalancerArn: !Ref WordPressLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  # === Auto Scaling Group ===
+  WordPressAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-asg'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WordPressLaunchTemplate
+        Version: !GetAtt WordPressLaunchTemplate.LatestVersionNumber
+      MinSize: '1'
+      MaxSize: '6'
+      DesiredCapacity: '1'
+      VPCZoneIdentifier:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+        - !Ref PublicSubnet3
+      TargetGroupARNs:
+        - !Ref WordPressTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-wordpress-asg'
+          PropagateAtLaunch: true
+
+  # === Auto Scaling Policy ===
+  WordPressCPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-cpu-scaling'
+      PolicyType: TargetTrackingScaling
+      AutoScalingGroupName: !Ref WordPressAutoScalingGroup
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 70.0
+        DisableScaleIn: false
 
 Outputs:
   WordPressURL:
-    Description: WordPress URL
-    Value: !Sub 'http://${WebServerInstance.PublicIp}/'
+    Description: WordPress URL via Load Balancer
+    Value: !Sub 'http://${WordPressLoadBalancer.DNSName}/'
 
-  SSHCommand:
-    Description: SSH command to connect to web server
-    Value: !Sub 'ssh -i ${WebServerKeyPair}.pem ec2-user@${WebServerInstance.PublicIp}'
+  LoadBalancerDNS:
+    Description: Application Load Balancer DNS name
+    Value: !Sub '${WordPressLoadBalancer.DNSName}'
 
   DatabaseEndpoint:
-    Description: RDS MariaDB endpoint for database connections
+    Description: RDS MariaDB endpoint
     Value: !Sub '${WordPressDB.Endpoint.Address}'
 
-  DatabasePort:
-    Description: RDS MariaDB port
-    Value: !Sub '${WordPressDB.Endpoint.Port}'
-
-  DatabaseName:
-    Description: WordPress database name
-    Value: 'wordpressdb'
-
-  DatabaseUsername:
-    Description: WordPress database username
-    Value: 'wordpress-user'
+  EFSFileSystemId:
+    Description: EFS File System ID for shared WordPress files
+    Value: !Ref WordPressEFS
