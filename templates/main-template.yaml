@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'Simple WordPress LAMP stack on AL2023'
+Description: 'WordPress LAMP stack with RDS MariaDB on AL2023'
 
 Parameters:
   AllowedSSHCIDR:
@@ -7,30 +7,102 @@ Parameters:
     Default: '0.0.0.0/0'
     Description: 'CIDR block for SSH access'
 
-  DatabaseRootPassword:
+  # Ny parameter för RDS
+  RDSMasterPassword:
     Type: String
     NoEcho: true
-    Default: 'ChangeMe123!'
-    Description: 'Root password for MariaDB (change this when deploy!)'
+    Default: 'ChangeMe789!'
+    Description: 'Master password for RDS MariaDB instance'
     MinLength: 8
 
   WordPressDBPassword:
     Type: String
     NoEcho: true
     Default: 'ChangeMe456!'
-    Description: 'WordPress database password (change this when deploy!)'
+    Description: 'WordPress database password'
     MinLength: 8
 
 Resources:
-  WebServerKeyPair:
-    Type: AWS::EC2::KeyPair
+  # === VPC och Subnets för RDS ===
+  VPC:
+    Type: AWS::EC2::VPC
     Properties:
-      KeyName: !Sub 'wordpress-key-${AWS::StackName}'
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
 
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-subnet-1'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-subnet-2'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetRouteTableAssociation2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # === Security Groups ===
   WebServerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Security group for WordPress
+      GroupDescription: Security group for WordPress web server
+      VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 22
@@ -41,26 +113,88 @@ Resources:
           ToPort: 80
           CidrIp: 0.0.0.0/0
 
+  # Ny security group för RDS
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for RDS MariaDB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+          Description: 'Allow MySQL/Aurora access from web servers'
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 0.0.0.0/0
+          Description: 'Allow MySQL/Aurora access from anywhere (for development)'
+
+  # === RDS Subnet Group ===
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for RDS database
+      SubnetIds:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-db-subnet-group'
+
+  # === RDS MariaDB Instance ===
+  WordPressDB:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-mariadb'
+      DBInstanceClass: db.t3.micro
+      Engine: mariadb
+      EngineVersion: '10.11.8'
+      AllocatedStorage: 20
+      StorageType: gp2
+      MasterUsername: admin
+      MasterUserPassword: !Ref RDSMasterPassword
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      PubliclyAccessible: true
+      BackupRetentionPeriod: 7
+      MultiAZ: false
+      StorageEncrypted: false
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-mariadb'
+
+  WebServerKeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: !Sub 'wordpress-key-${AWS::StackName}'
+
   WebServerInstance:
     Type: AWS::EC2::Instance
+    DependsOn: WordPressDB
     Properties:
       ImageId: ami-0b83c7f5e2823d1f4 # Amazon Linux 2023
       InstanceType: t3.micro
       KeyName: !Ref WebServerKeyPair
       SecurityGroupIds:
-        - !GetAtt WebServerSecurityGroup.GroupId
+        - !Ref WebServerSecurityGroup
+      SubnetId: !Ref PublicSubnet1
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
+          exec > >(tee /var/log/user-data.log|logger -t user-data -s 2>/dev/console) 2>&1
 
           # === LAMP Tutorial - Install packages ===
           dnf upgrade -y
           dnf install -y httpd wget php-fpm php-mysqli php-json php php-devel
-          dnf install -y mariadb105-server php-mysqlnd php-gd
+          dnf install -y php-mysqlnd php-gd mariadb105
 
           # === LAMP Tutorial - Start services ===
-          systemctl start httpd mariadb
-          systemctl enable httpd mariadb
+          systemctl start httpd php-fpm
+          systemctl enable httpd php-fpm
 
           # === LAMP Tutorial - File permissions ===
           usermod -a -G apache ec2-user
@@ -69,34 +203,25 @@ Resources:
           find /var/www -type d -exec chmod 2775 {} \;
           find /var/www -type f -exec chmod 0664 {} \;
 
-          # === LAMP Tutorial - Secure database ===
-          mysql -u root << 'EOF'
-          ALTER USER 'root'@'localhost' IDENTIFIED BY '${DatabaseRootPassword}';
-          DELETE FROM mysql.user WHERE User='';
-          DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
-          DROP DATABASE IF EXISTS test;
-          DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
-          FLUSH PRIVILEGES;
-          EOF
-
           # === WordPress Tutorial - Download WordPress ===
           cd /home/ec2-user
           wget https://wordpress.org/latest.tar.gz
           tar -xzf latest.tar.gz
 
-          # === WordPress Tutorial - Create database ===
-          mysql -u root -p${DatabaseRootPassword} << 'EOF'
-          CREATE USER 'wordpress-user'@'localhost' IDENTIFIED BY '${WordPressDBPassword}';
-          CREATE DATABASE `wordpress-db`;
-          GRANT ALL PRIVILEGES ON `wordpress-db`.* TO "wordpress-user"@"localhost";
+          # === WordPress Tutorial - Create database on RDS ===
+          mysql -h ${WordPressDB.Endpoint.Address} -u admin -p${RDSMasterPassword} << 'EOF'
+          CREATE USER 'wordpress-user'@'%' IDENTIFIED BY '${WordPressDBPassword}';
+          CREATE DATABASE IF NOT EXISTS `wordpressdb`;
+          GRANT ALL PRIVILEGES ON `wordpressdb`.* TO 'wordpress-user'@'%';
           FLUSH PRIVILEGES;
           EOF
 
           # === WordPress Tutorial - Configure wp-config.php ===
           cp wordpress/wp-config-sample.php wordpress/wp-config.php
-          sed -i "s/database_name_here/wordpress-db/" wordpress/wp-config.php
+          sed -i "s/database_name_here/wordpressdb/" wordpress/wp-config.php
           sed -i "s/username_here/wordpress-user/" wordpress/wp-config.php
           sed -i "s/password_here/${WordPressDBPassword}/" wordpress/wp-config.php
+          sed -i "s/localhost/${WordPressDB.Endpoint.Address}/" wordpress/wp-config.php
 
           # === WordPress Tutorial - Install WordPress files ===
           cp -r wordpress/* /var/www/html/
@@ -120,5 +245,21 @@ Outputs:
     Value: !Sub 'http://${WebServerInstance.PublicIp}/'
 
   SSHCommand:
-    Description: SSH command
+    Description: SSH command to connect to web server
     Value: !Sub 'ssh -i ${WebServerKeyPair}.pem ec2-user@${WebServerInstance.PublicIp}'
+
+  DatabaseEndpoint:
+    Description: RDS MariaDB endpoint for database connections
+    Value: !Sub '${WordPressDB.Endpoint.Address}'
+
+  DatabasePort:
+    Description: RDS MariaDB port
+    Value: !Sub '${WordPressDB.Endpoint.Port}'
+
+  DatabaseName:
+    Description: WordPress database name
+    Value: 'wordpressdb'
+
+  DatabaseUsername:
+    Description: WordPress database username
+    Value: 'wordpress-user'
