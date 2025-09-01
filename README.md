@@ -44,10 +44,12 @@ chmod +x scripts/*.sh
 ## 📁 Structure
 
 ```
-├── scripts/           # Deployment and utility scripts
-├── templates/         # CloudFormation template
-├── docs/             # Detailed documentation
-└── images/           # Architecture diagrams
+├── docs/             # Project documentation
+├── images/           # Architecture diagrams and screenshots
+├── scripts/          # Deployment and utility scripts
+├── styles/           # CSS stylesheets for documentation
+├── templates/        # CloudFormation template
+└── README.md         # This file
 ```
 
 ## 🛡️ Security Features
