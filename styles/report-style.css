@@ -234,3 +234,21 @@ pre {
   border-radius: 6px;
   margin: 16pt 0;
 }
+
+/* Håll ihop bildtext och bild */
+.image-with-caption {
+  page-break-inside: avoid;
+  margin: 12pt 0;
+}
+
+/* Undvik sidbrytning efter blockquotes som följs av bilder */
+blockquote + p img,
+blockquote + img {
+  page-break-before: avoid;
+}
+
+/* Håll ihop kod-block med efterföljande bild */
+pre + blockquote,
+pre + p img {
+  page-break-before: avoid;
+}
